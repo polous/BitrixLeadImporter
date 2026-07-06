@@ -1,0 +1,15 @@
+bin/
+obj/
+dist/
+data/
+
+.env
+google-service-account.json
+
+*.user
+*.suo
+*.log
+*.tmp
+*.xlsx
+*.xls
+*.csv
