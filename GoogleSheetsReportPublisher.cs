@@ -194,7 +194,7 @@ internal sealed partial class GoogleSheetsReportPublisher
             }
         };
 
-        foreach (var existing in existingSheets.Where(sheet => targetNames.Contains(sheet.Key)))
+        foreach (var existing in existingSheets.Where(sheet => targetNames.Contains(sheet.Key) || IsLegacyReportSheet(sheet.Key)))
         {
             requests.Add(new { deleteSheet = new { sheetId = existing.Value } });
         }
@@ -222,6 +222,11 @@ internal sealed partial class GoogleSheetsReportPublisher
         requests.Add(new { deleteSheet = new { sheetId = tempSheetId } });
         progress?.Report("Пересоздаю листы Google-таблицы...");
         await BatchUpdateAsync(spreadsheetId, requests, cancellationToken);
+    }
+
+    private static bool IsLegacyReportSheet(string sheetName)
+    {
+        return string.Equals(sheetName, "Воронка", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task WriteValuesAsync(string spreadsheetId, IReadOnlyList<XlsxSheet> sheets, CancellationToken cancellationToken)

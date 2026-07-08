@@ -38,10 +38,14 @@ internal sealed class AnalyticsReportService
             progress?.Report($"Исключено сделок с неизвестными/уволенными ответственными: {loadedDeals.Count - deals.Length}.");
         }
 
+        progress?.Report("Загружаю историю движения сделок по стадиям...");
+        var stageEvents = await LoadStageHistoryAsync(cancellationToken);
+        progress?.Report($"Событий движения по стадиям: {stageEvents.Count}.");
+
         await ResolveContactsAsync(deals, progress, cancellationToken);
         await ResolveIblockValuesAsync(deals, fieldMetadata, progress, cancellationToken);
 
-        var report = BuildWorkbook(deals);
+        var report = BuildWorkbook(deals, stageEvents);
         var reportsDir = Path.Combine(AppStorage.DataDirectory, "reports");
         var fileName = "analytics.xlsx";
         var path = Path.Combine(reportsDir, fileName);
@@ -135,6 +139,7 @@ internal sealed class AnalyticsReportService
 
         AddSelectIfMapped(select, "ContactName");
         AddSelectIfMapped(select, "Address");
+        AddSelectIfMapped(select, "Region");
         AddSelectIfMapped(select, "Activity");
 
         var result = new List<AnalyticsDeal>();
@@ -169,6 +174,66 @@ internal sealed class AnalyticsReportService
         return result;
     }
 
+    private async Task<IReadOnlyList<StageMovementEvent>> LoadStageHistoryAsync(CancellationToken cancellationToken)
+    {
+        var result = new List<StageMovementEvent>();
+        for (var start = 0; ; start += 50)
+        {
+            using var document = await _client.CallAsync("crm.stagehistory.list", new
+            {
+                entityTypeId = 2,
+                order = new Dictionary<string, string> { ["ID"] = "ASC" },
+                filter = new Dictionary<string, object?> { ["CATEGORY_ID"] = _crmConfig.CategoryId },
+                select = new[] { "ID", "TYPE_ID", "OWNER_ID", "CATEGORY_ID", "STAGE_ID", "STATUS_ID", "CREATED_TIME" },
+                start
+            }, cancellationToken);
+
+            var itemsElement = ExtractListResult(document.RootElement);
+            if (itemsElement.ValueKind != JsonValueKind.Array)
+            {
+                break;
+            }
+
+            var pageCount = 0;
+            foreach (var item in itemsElement.EnumerateArray())
+            {
+                pageCount++;
+                var dealId = GetString(item, "OWNER_ID");
+                var typeId = ParseInt(GetString(item, "TYPE_ID"));
+                var stageId = FirstNonEmpty(GetString(item, "STAGE_ID"), GetString(item, "STATUS_ID"));
+                var eventAt = ParseDate(GetString(item, "CREATED_TIME"));
+                if (!string.IsNullOrWhiteSpace(dealId) && !string.IsNullOrWhiteSpace(stageId) && eventAt != DateTime.MinValue)
+                {
+                    result.Add(new StageMovementEvent(dealId, typeId, stageId, eventAt));
+                }
+            }
+
+            if (pageCount < 50)
+            {
+                break;
+            }
+        }
+
+        return result;
+    }
+
+    private static JsonElement ExtractListResult(JsonElement root)
+    {
+        if (!root.TryGetProperty("result", out var result))
+        {
+            return default;
+        }
+
+        if (result.ValueKind == JsonValueKind.Array)
+        {
+            return result;
+        }
+
+        return result.ValueKind == JsonValueKind.Object && result.TryGetProperty("items", out var items)
+            ? items
+            : default;
+    }
+
     private void AddSelectIfMapped(List<string> select, string logicalName)
     {
         if (_crmConfig.FieldCodes.TryGetValue(logicalName, out var field) && !string.IsNullOrWhiteSpace(field))
@@ -193,7 +258,7 @@ internal sealed class AnalyticsReportService
             ModifiedAt = ParseDate(GetString(item, "DATE_MODIFY")),
             ContactName = GetMappedDisplayValue(item, "ContactName", fieldMetadata),
             ContactIds = ExtractContactIds(item),
-            LocationRawValues = GetMappedRawValues(item, "Address"),
+            LocationRawValues = FirstNonEmptyValues(GetMappedRawValues(item, "Region"), GetMappedRawValues(item, "Address")),
             Activity = GetMappedDisplayValue(item, "Activity", fieldMetadata)
         };
     }
@@ -254,7 +319,12 @@ internal sealed class AnalyticsReportService
         IProgress<string>? progress,
         CancellationToken cancellationToken)
     {
-        if (!fieldMetadata.TryGetValue("Address", out var metadata)
+        var metadata = fieldMetadata.TryGetValue("Region", out var regionMetadata)
+            ? regionMetadata
+            : fieldMetadata.TryGetValue("Address", out var addressMetadata)
+                ? addressMetadata
+                : null;
+        if (metadata is null
             || !string.Equals(metadata.Type, "iblock_element", StringComparison.OrdinalIgnoreCase)
             || metadata.IblockId <= 0)
         {
@@ -331,9 +401,11 @@ internal sealed class AnalyticsReportService
         return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
 
-    private IReadOnlyList<XlsxSheet> BuildWorkbook(IReadOnlyList<AnalyticsDeal> deals)
+    private IReadOnlyList<XlsxSheet> BuildWorkbook(
+        IReadOnlyList<AnalyticsDeal> deals,
+        IReadOnlyList<StageMovementEvent> stageEvents)
     {
-        var dates = BuildReportDates(deals);
+        var dates = BuildReportDates(deals, stageEvents);
         var managers = deals
             .GroupBy(deal => new { deal.AssignedById, deal.AssignedByName })
             .Select(group => new ManagerDeals(group.Key.AssignedById, group.Key.AssignedByName, group.ToArray()))
@@ -344,7 +416,8 @@ internal sealed class AnalyticsReportService
         return new[]
         {
             BuildUpdatedAtSheet(),
-            BuildFunnelSheet(managers, dates),
+            BuildArrivalSheet(managers, dates, stageEvents),
+            BuildFunnelSheet(managers, dates, stageEvents),
             BuildKpControlSheet(deals),
             BuildSummarySheet(deals),
             BuildManagersSheet(deals),
@@ -363,13 +436,16 @@ internal sealed class AnalyticsReportService
         return new XlsxSheet("Дата обновления", rows, new double[] { 24 });
     }
 
-    private static IReadOnlyList<DateTime> BuildReportDates(IReadOnlyList<AnalyticsDeal> deals)
+    private static IReadOnlyList<DateTime> BuildReportDates(
+        IReadOnlyList<AnalyticsDeal> deals,
+        IReadOnlyList<StageMovementEvent> stageEvents)
     {
         var today = DateTime.Today;
         var start = new DateTime(today.Year, 6, 22);
-        var dates = deals
-            .Select(deal => deal.CreatedAt.Date)
+        var dates = deals.SelectMany(deal => new[] { deal.CreatedAt.Date, deal.ModifiedAt.Date })
+            .Concat(stageEvents.Select(item => item.EventAt.Date))
             .Where(date => date >= start && date <= today)
+            .Where(date => date != DateTime.MinValue.Date)
             .Distinct()
             .OrderBy(date => date)
             .ToArray();
@@ -377,7 +453,49 @@ internal sealed class AnalyticsReportService
         return dates.Length > 0 ? dates : new[] { start };
     }
 
-    private XlsxSheet BuildFunnelSheet(IReadOnlyList<ManagerDeals> managers, IReadOnlyList<DateTime> dates)
+    private XlsxSheet BuildArrivalSheet(
+        IReadOnlyList<ManagerDeals> managers,
+        IReadOnlyList<DateTime> dates,
+        IReadOnlyList<StageMovementEvent> stageEvents)
+    {
+        var rows = new List<IReadOnlyList<XlsxCell>>
+        {
+            BuildDateHeader(dates, includeTotal: true)
+        };
+
+        var stages = _crmConfig.StageNames
+            .Select(pair => new StageInfo(pair.Key, pair.Value))
+            .Where(stage => IsLeadOrRefusalStage(stage.Name))
+            .ToArray();
+        var stageEventsByDeal = stageEvents
+            .Where(item => item.IsCreation)
+            .GroupBy(item => item.DealId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var managerGroup in managers)
+        {
+            rows.Add(new[] { XlsxCell.Text(managerGroup.AssignedByName, 1) });
+            var cells = new List<XlsxCell> { XlsxCell.Text("Заведено карточек", 1) };
+            var total = 0;
+            foreach (var date in dates)
+            {
+                var count = stages.Sum(stage => CountFunnelArrival(managerGroup.Deals, stageEventsByDeal, stage.Id, date));
+                total += count;
+                cells.Add(XlsxCell.Number(count, 3));
+            }
+
+            cells.Add(XlsxCell.Number(total, 3));
+            rows.Add(cells);
+            rows.Add(Array.Empty<XlsxCell>());
+        }
+
+        return new XlsxSheet("Приход", rows, BuildWidths(dates.Count + 2, first: 28, other: 11));
+    }
+
+    private XlsxSheet BuildFunnelSheet(
+        IReadOnlyList<ManagerDeals> managers,
+        IReadOnlyList<DateTime> dates,
+        IReadOnlyList<StageMovementEvent> stageEvents)
     {
         var rows = new List<IReadOnlyList<XlsxCell>>
         {
@@ -386,7 +504,11 @@ internal sealed class AnalyticsReportService
 
         var stages = _crmConfig.StageNames
             .Select(pair => new StageInfo(pair.Key, pair.Value))
+            .Where(stage => !IsHiddenMovementStage(stage.Name))
             .ToArray();
+        var stageEventsByDeal = stageEvents
+            .GroupBy(item => item.DealId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
 
         foreach (var managerGroup in managers)
         {
@@ -396,40 +518,96 @@ internal sealed class AnalyticsReportService
                 var cells = new List<XlsxCell> { XlsxCell.Text(stage.Name, 1) };
                 foreach (var date in dates)
                 {
-                    cells.Add(XlsxCell.Number(managerGroup.Deals.Count(deal => deal.CreatedAt.Date == date.Date && SameStage(deal.StageId, stage.Id)), 3));
+                    cells.Add(XlsxCell.Number(CountFunnelActivity(managerGroup.Deals, stageEventsByDeal, stage.Id, date), 3));
                 }
 
                 rows.Add(cells);
             }
 
-            rows.Add(BuildConversionRow("Конверсия из лида в КП", managerGroup.Deals, dates, IsKpStage));
-            rows.Add(BuildConversionRow("Конверсия из лида в сделку", managerGroup.Deals, dates, IsErpStage));
+            rows.Add(BuildConversionRow("Конверсия из лида/отказа в КП", managerGroup.Deals, dates, stages, stageEventsByDeal, CountFunnelActivity, IsKpStageName));
+            rows.Add(BuildConversionRow("Конверсия из лида/отказа в сделку", managerGroup.Deals, dates, stages, stageEventsByDeal, CountFunnelActivity, IsErpStageName));
             rows.Add(Array.Empty<XlsxCell>());
         }
 
-        return new XlsxSheet("Воронка", rows, BuildWidths(dates.Count + 1, first: 28, other: 11));
+        return new XlsxSheet("Движение", rows, BuildWidths(dates.Count + 1, first: 28, other: 11));
     }
 
-    private static IReadOnlyList<XlsxCell> BuildDateHeader(IReadOnlyList<DateTime> dates)
+    private static int CountFunnelArrival(
+        IReadOnlyList<AnalyticsDeal> managerDeals,
+        IReadOnlyDictionary<string, StageMovementEvent[]> creationEventsByDeal,
+        string stageId,
+        DateTime date)
+    {
+        var dealIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var deal in managerDeals)
+        {
+            if (creationEventsByDeal.TryGetValue(deal.Id, out var events))
+            {
+                if (events.Any(item => item.EventAt.Date == date.Date && SameStage(item.StageId, stageId)))
+                {
+                    dealIds.Add(deal.Id);
+                }
+
+                continue;
+            }
+
+            if (deal.CreatedAt.Date == date.Date && SameStage(deal.StageId, stageId))
+            {
+                dealIds.Add(deal.Id);
+            }
+        }
+
+        return dealIds.Count;
+    }
+
+    private static int CountFunnelActivity(
+        IReadOnlyList<AnalyticsDeal> managerDeals,
+        IReadOnlyDictionary<string, StageMovementEvent[]> stageEventsByDeal,
+        string stageId,
+        DateTime date)
+    {
+        var dealIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var deal in managerDeals)
+        {
+            if (stageEventsByDeal.TryGetValue(deal.Id, out var events)
+                && events.Any(item => item.EventAt.Date == date.Date && SameStage(item.StageId, stageId)))
+            {
+                dealIds.Add(deal.Id);
+            }
+        }
+
+        return dealIds.Count;
+    }
+
+    private static IReadOnlyList<XlsxCell> BuildDateHeader(IReadOnlyList<DateTime> dates, bool includeTotal = false)
     {
         var cells = new List<XlsxCell> { XlsxCell.Text("Менеджер / показатель", 1) };
         cells.AddRange(dates.Select(date => XlsxCell.Text(date.ToString("dd.MM", CultureInfo.InvariantCulture), 1)));
+        if (includeTotal)
+        {
+            cells.Add(XlsxCell.Text("Всего", 1));
+        }
+
         return cells;
     }
 
     private static IReadOnlyList<XlsxCell> BuildConversionRow(
         string label,
-        IEnumerable<AnalyticsDeal> managerDeals,
+        IReadOnlyList<AnalyticsDeal> managerDeals,
         IReadOnlyList<DateTime> dates,
-        Func<AnalyticsDeal, bool> numeratorPredicate)
+        IReadOnlyList<StageInfo> stages,
+        IReadOnlyDictionary<string, StageMovementEvent[]> stageEventsByDeal,
+        Func<IReadOnlyList<AnalyticsDeal>, IReadOnlyDictionary<string, StageMovementEvent[]>, string, DateTime, int> counter,
+        Func<string, bool> numeratorStagePredicate)
     {
-        var deals = managerDeals.ToArray();
+        var sourceStages = stages.Where(stage => IsLeadOrRefusalStage(stage.Name)).ToArray();
+        var numeratorStages = stages.Where(stage => numeratorStagePredicate(stage.Name)).ToArray();
         var cells = new List<XlsxCell> { XlsxCell.Text(label, 1) };
         foreach (var date in dates)
         {
-            var created = deals.Count(deal => deal.CreatedAt.Date == date.Date);
-            var numerator = deals.Count(deal => deal.CreatedAt.Date == date.Date && numeratorPredicate(deal));
-            cells.Add(XlsxCell.Number(created == 0 ? 0 : (double)numerator / created, 4));
+            var source = sourceStages.Sum(stage => counter(managerDeals, stageEventsByDeal, stage.Id, date));
+            var numerator = numeratorStages.Sum(stage => counter(managerDeals, stageEventsByDeal, stage.Id, date));
+            cells.Add(XlsxCell.Number(source == 0 ? 0 : (double)numerator / source, 4));
         }
 
         return cells;
@@ -896,13 +1074,38 @@ internal sealed class AnalyticsReportService
 
     private static bool IsKpStage(AnalyticsDeal deal)
     {
-        var value = Normalize(deal.StageName);
-        return value.Contains("кп", StringComparison.Ordinal) || value.Contains("коммер", StringComparison.Ordinal);
+        return IsKpStageName(deal.StageName);
     }
 
     private static bool IsErpStage(AnalyticsDeal deal)
     {
-        var value = Normalize(deal.StageName);
+        return IsErpStageName(deal.StageName);
+    }
+
+    private static bool IsLeadOrRefusalStage(string stageName)
+    {
+        var value = Normalize(stageName);
+        return value.Equals("лид", StringComparison.Ordinal)
+            || value.Contains("отказ", StringComparison.Ordinal);
+    }
+
+    private static bool IsHiddenMovementStage(string stageName)
+    {
+        var value = Normalize(stageName);
+        return value.Contains("мусор", StringComparison.Ordinal)
+            || (value.Contains("в работе", StringComparison.Ordinal)
+                && (value.Contains("1с", StringComparison.Ordinal) || value.Contains("1c", StringComparison.Ordinal)));
+    }
+
+    private static bool IsKpStageName(string stageName)
+    {
+        var value = Normalize(stageName);
+        return value.Contains("кп", StringComparison.Ordinal) || value.Contains("коммер", StringComparison.Ordinal);
+    }
+
+    private static bool IsErpStageName(string stageName)
+    {
+        var value = Normalize(stageName);
         return value.Contains("erp", StringComparison.Ordinal) || value.Contains("1с", StringComparison.Ordinal) || value.Contains("1c", StringComparison.Ordinal);
     }
 
@@ -919,6 +1122,11 @@ internal sealed class AnalyticsReportService
     private static string FirstNonEmpty(params string[] values)
     {
         return values.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? "";
+    }
+
+    private static IReadOnlyList<string> FirstNonEmptyValues(params IReadOnlyList<string>[] values)
+    {
+        return values.FirstOrDefault(value => value.Count > 0) ?? Array.Empty<string>();
     }
 
     private static string CleanLocationValues(IReadOnlyList<string> values, IReadOnlyDictionary<string, string> bitrixNames)
@@ -992,6 +1200,11 @@ internal sealed class AnalyticsReportService
     }
 
     private sealed record StageInfo(string Id, string Name);
+
+    private sealed record StageMovementEvent(string DealId, int TypeId, string StageId, DateTime EventAt)
+    {
+        public bool IsCreation => TypeId == 1;
+    }
 
     private sealed record ManagerDeals(int AssignedById, string AssignedByName, IReadOnlyList<AnalyticsDeal> Deals);
 

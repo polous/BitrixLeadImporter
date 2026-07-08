@@ -946,12 +946,77 @@ internal sealed class LeadImportService
             return;
         }
 
-        if (!_crmConfig.FieldCodes.TryGetValue(logicalName, out var bitrixField) || string.IsNullOrWhiteSpace(bitrixField))
+        if (!_crmConfig.Fields.TryGetValue(logicalName, out var field) || string.IsNullOrWhiteSpace(field.Code))
         {
             return;
         }
 
-        fields[$"fields[{bitrixField}]"] = value.Trim();
+        var preparedValue = ResolveFieldValue(field, logicalName, value);
+        if (string.IsNullOrWhiteSpace(preparedValue))
+        {
+            return;
+        }
+
+        fields[$"fields[{field.Code}]"] = preparedValue;
+    }
+
+    private static string ResolveFieldValue(CrmFieldInfo field, string logicalName, string value)
+    {
+        value = value.Trim();
+        if (!field.IsListLike)
+        {
+            return value;
+        }
+
+        return TryResolveListItemId(field.Items, value, logicalName) ?? "";
+    }
+
+    private static string? TryResolveListItemId(
+        IReadOnlyDictionary<string, string> items,
+        string value,
+        string logicalName)
+    {
+        var candidates = new List<string> { value };
+        if (string.Equals(logicalName, "Region", StringComparison.OrdinalIgnoreCase))
+        {
+            var normalizedRegion = RussianGeoNormalizer.NormalizeRegionName(value);
+            if (!string.IsNullOrWhiteSpace(normalizedRegion))
+            {
+                candidates.Add(normalizedRegion);
+            }
+        }
+
+        foreach (var candidate in candidates.Where(item => !string.IsNullOrWhiteSpace(item)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var candidateKey = XlsxLeadReader.NormalizeKey(candidate);
+            foreach (var item in items)
+            {
+                var itemKey = XlsxLeadReader.NormalizeKey(item.Value);
+                if (string.Equals(itemKey, candidateKey, StringComparison.Ordinal) || SameWordSet(itemKey, candidateKey))
+                {
+                    return item.Key;
+                }
+            }
+
+            foreach (var item in items)
+            {
+                var itemKey = XlsxLeadReader.NormalizeKey(item.Value);
+                if (itemKey.Contains(candidateKey, StringComparison.Ordinal)
+                    || candidateKey.Contains(itemKey, StringComparison.Ordinal))
+                {
+                    return item.Key;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool SameWordSet(string left, string right)
+    {
+        var leftWords = left.Split(' ', StringSplitOptions.RemoveEmptyEntries).OrderBy(value => value).ToArray();
+        var rightWords = right.Split(' ', StringSplitOptions.RemoveEmptyEntries).OrderBy(value => value).ToArray();
+        return leftWords.SequenceEqual(rightWords, StringComparer.Ordinal);
     }
 
     private static string BuildComment(LeadRow row)

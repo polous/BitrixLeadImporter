@@ -70,12 +70,31 @@ internal sealed record BitrixUser(int Id, string Name)
     public override string ToString() => Name;
 }
 
+internal sealed record CrmFieldInfo(
+    string Code,
+    string Type,
+    IReadOnlyDictionary<string, string> Items,
+    int IblockId = 0,
+    string IblockTypeId = "")
+{
+    public bool IsListLike => Items.Count > 0;
+}
+
 internal sealed record ResolvedCrmConfig(
     int CategoryId,
     string StageId,
-    IReadOnlyDictionary<string, string> FieldCodes,
+    IReadOnlyDictionary<string, CrmFieldInfo> Fields,
     IReadOnlyDictionary<string, string> StageNames,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    public IReadOnlyDictionary<string, string> FieldCodes =>
+        Fields.ToDictionary(pair => pair.Key, pair => pair.Value.Code, StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyList<string> RegionNames =>
+        Fields.TryGetValue("Region", out var field)
+            ? field.Items.Values.OrderBy(value => value, StringComparer.CurrentCultureIgnoreCase).ToArray()
+            : Array.Empty<string>();
+}
 
 internal sealed class ImportLogEntry
 {
@@ -151,8 +170,8 @@ internal static class SettingsDefaults
             ["CompanyType"] = new() { Labels = ["Тип компании"] },
             ["Phone"] = new() { Labels = ["Телефон"] },
             ["Email"] = new() { Labels = ["Электронная почта / мессенджер", "Email", "E-mail", "Почта"] },
-            ["Address"] = new() { Labels = ["Местонахождение организации", "Юридический адрес", "Адрес"] },
-            ["Region"] = new() { Labels = ["Регион", "Местонахождение организации"] },
+            ["Address"] = new() { Labels = ["Юридический адрес", "Адрес"] },
+            ["Region"] = new() { BitrixField = "UF_CRM_1783418318", Labels = ["Регион РФ", "Регионы РФ", "Регион"] },
             ["City"] = new() { Labels = ["Город"] },
             ["Website"] = new() { Labels = ["Сайт"] },
             ["Source"] = new() { Labels = ["Источник получения лида", "Источник"] },

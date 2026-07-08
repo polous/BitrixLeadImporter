@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>bitrix-lead-analytics-runner</AssemblyName>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\..\AnalyticsReportService.cs" Link="AnalyticsReportService.cs" />
+    <Compile Include="..\..\AppStorage.cs" Link="AppStorage.cs" />
+    <Compile Include="..\..\BitrixClient.cs" Link="BitrixClient.cs" />
+    <Compile Include="..\..\BitrixMetadataService.cs" Link="BitrixMetadataService.cs" />
+    <Compile Include="..\..\GoogleSheetsReportPublisher.cs" Link="GoogleSheetsReportPublisher.cs" />
+    <Compile Include="..\..\Models.cs" Link="Models.cs" />
+    <Compile Include="..\..\RussianGeoNormalizer.cs" Link="RussianGeoNormalizer.cs" />
+    <Compile Include="..\..\SimpleXlsxWriter.cs" Link="SimpleXlsxWriter.cs" />
+    <Compile Include="..\..\XlsxLeadReader.cs" Link="XlsxLeadReader.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\appsettings.json" LogicalName="appsettings.json" />
+    <EmbeddedResource Include="..\..\.env" LogicalName="BitrixLeadImporter.env" Condition="Exists('..\..\.env')" />
+    <EmbeddedResource Include="..\..\google-service-account.json" LogicalName="BitrixLeadImporter.google-service-account.json" Condition="Exists('..\..\google-service-account.json')" />
+  </ItemGroup>
+
+</Project>

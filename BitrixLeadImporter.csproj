@@ -26,4 +26,10 @@
     <EmbeddedResource Include="google-service-account.json" LogicalName="BitrixLeadImporter.google-service-account.json" Condition="Exists('google-service-account.json')" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Remove="tools\**\*.cs" />
+    <EmbeddedResource Remove="tools\**\*" />
+    <None Remove="tools\**\*" />
+  </ItemGroup>
+
 </Project>

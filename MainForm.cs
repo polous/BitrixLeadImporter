@@ -951,6 +951,8 @@ public sealed class MainForm : Form
         var client = new BitrixClient(_settings.BitrixWebhook);
         var metadata = new BitrixMetadataService(client, _settings);
         var config = await metadata.ResolveAsync(CancellationToken.None);
+        _resolvedCrmConfig = config;
+        RefreshRegionFilterItems(config);
         LogInfo($"Воронка: {_settings.DealCategoryName} -> CATEGORY_ID={config.CategoryId}");
         LogInfo($"Этап: {_settings.DealStageName} -> STAGE_ID={config.StageId}");
         foreach (var warning in config.Warnings)
@@ -959,6 +961,28 @@ public sealed class MainForm : Form
         }
 
         return config;
+    }
+
+    private void RefreshRegionFilterItems(ResolvedCrmConfig config)
+    {
+        if (config.RegionNames.Count == 0)
+        {
+            return;
+        }
+
+        var current = _regionFilterComboBox.Text;
+        _regionFilterComboBox.BeginUpdate();
+        try
+        {
+            _regionFilterComboBox.Items.Clear();
+            _regionFilterComboBox.Items.Add("");
+            _regionFilterComboBox.Items.AddRange(config.RegionNames.Cast<object>().ToArray());
+            _regionFilterComboBox.Text = current;
+        }
+        finally
+        {
+            _regionFilterComboBox.EndUpdate();
+        }
     }
 
     private bool ValidateReadyForBitrix()

@@ -146,7 +146,7 @@ internal sealed class BitrixMetadataService
         return categoryId > 0 ? $"C{categoryId}:NEW" : "NEW";
     }
 
-    private async Task<IReadOnlyDictionary<string, string>> ResolveDealFieldsAsync(CancellationToken cancellationToken)
+    private async Task<IReadOnlyDictionary<string, CrmFieldInfo>> ResolveDealFieldsAsync(CancellationToken cancellationToken)
     {
         using var document = await _client.CallAsync("crm.deal.fields", new { }, cancellationToken);
         var availableFields = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
@@ -158,31 +158,158 @@ internal sealed class BitrixMetadataService
             }
         }
 
-        var resolved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var resolved = new Dictionary<string, CrmFieldInfo>(StringComparer.OrdinalIgnoreCase);
         foreach (var pair in _settings.DealFields)
         {
             var configuredCode = pair.Value.BitrixField?.Trim() ?? "";
             if (!string.IsNullOrWhiteSpace(configuredCode) && availableFields.ContainsKey(configuredCode))
             {
-                resolved[pair.Key] = configuredCode;
+                resolved[pair.Key] = await BuildFieldInfoAsync(configuredCode, availableFields[configuredCode], cancellationToken);
                 continue;
             }
 
             if (!string.IsNullOrWhiteSpace(configuredCode) && IsKnownWritableStandardDealField(configuredCode))
             {
-                resolved[pair.Key] = configuredCode;
+                resolved[pair.Key] = new CrmFieldInfo(configuredCode, "string", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
                 continue;
             }
 
+            if (string.Equals(pair.Key, "Region", StringComparison.OrdinalIgnoreCase))
+            {
+                var regionField = FindFieldByLabels(availableFields, ["Регион РФ", "Регионы РФ"]);
+                if (!string.IsNullOrWhiteSpace(regionField))
+                {
+                    resolved[pair.Key] = await BuildFieldInfoAsync(regionField, availableFields[regionField], cancellationToken);
+                    continue;
+                }
+            }
+
             var labels = pair.Value.Labels ?? [];
-            var found = availableFields.FirstOrDefault(field => FieldMatchesLabels(field.Value, labels)).Key;
+            var found = FindFieldByLabels(availableFields, labels);
             if (!string.IsNullOrWhiteSpace(found))
             {
-                resolved[pair.Key] = found;
+                resolved[pair.Key] = await BuildFieldInfoAsync(found, availableFields[found], cancellationToken);
             }
         }
 
         return resolved;
+    }
+
+    private static string FindFieldByLabels(
+        IReadOnlyDictionary<string, JsonElement> availableFields,
+        IReadOnlyCollection<string> labels)
+    {
+        return availableFields.FirstOrDefault(field => FieldMatchesLabels(field.Value, labels)).Key ?? "";
+    }
+
+    private async Task<CrmFieldInfo> BuildFieldInfoAsync(
+        string code,
+        JsonElement fieldInfo,
+        CancellationToken cancellationToken)
+    {
+        var type = fieldInfo.TryGetProperty("type", out var typeElement) ? BitrixClient.GetString(typeElement) : "";
+        var items = ExtractEnumerationItems(fieldInfo);
+        var iblockId = ExtractIblockId(fieldInfo);
+        var iblockTypeId = "";
+        if (items.Count == 0
+            && iblockId > 0
+            && string.Equals(type, "iblock_element", StringComparison.OrdinalIgnoreCase))
+        {
+            var loaded = await TryLoadIblockElementNamesAsync(iblockId, cancellationToken);
+            items = loaded.Items;
+            iblockTypeId = loaded.IblockTypeId;
+        }
+
+        return new CrmFieldInfo(code, type, items, iblockId, iblockTypeId);
+    }
+
+    private static IReadOnlyDictionary<string, string> ExtractEnumerationItems(JsonElement fieldInfo)
+    {
+        var items = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!fieldInfo.TryGetProperty("items", out var itemsElement) || itemsElement.ValueKind != JsonValueKind.Array)
+        {
+            return items;
+        }
+
+        foreach (var item in itemsElement.EnumerateArray())
+        {
+            var id = item.TryGetProperty("ID", out var idElement) ? BitrixClient.GetString(idElement) : "";
+            var value = item.TryGetProperty("VALUE", out var valueElement) ? BitrixClient.GetString(valueElement) : "";
+            if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(value))
+            {
+                items[id] = value;
+            }
+        }
+
+        return items;
+    }
+
+    private static int ExtractIblockId(JsonElement fieldInfo)
+    {
+        if (!fieldInfo.TryGetProperty("settings", out var settings)
+            || settings.ValueKind != JsonValueKind.Object
+            || !settings.TryGetProperty("IBLOCK_ID", out var iblockElement))
+        {
+            return 0;
+        }
+
+        return int.TryParse(BitrixClient.GetString(iblockElement), out var id) ? id : 0;
+    }
+
+    private async Task<(IReadOnlyDictionary<string, string> Items, string IblockTypeId)> TryLoadIblockElementNamesAsync(
+        int iblockId,
+        CancellationToken cancellationToken)
+    {
+        foreach (var iblockType in new[] { "lists", "bitrix_processes", "lists_socnet" })
+        {
+            try
+            {
+                var items = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (var start = 0; ; start += 50)
+                {
+                    using var document = await _client.CallAsync("lists.element.get", new
+                    {
+                        IBLOCK_TYPE_ID = iblockType,
+                        IBLOCK_ID = iblockId.ToString(),
+                        FILTER = new Dictionary<string, string>(),
+                        start
+                    }, cancellationToken);
+
+                    if (!document.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array)
+                    {
+                        break;
+                    }
+
+                    var pageCount = 0;
+                    foreach (var item in result.EnumerateArray())
+                    {
+                        pageCount++;
+                        var id = item.TryGetProperty("ID", out var idElement) ? BitrixClient.GetString(idElement) : "";
+                        var name = item.TryGetProperty("NAME", out var nameElement) ? BitrixClient.GetString(nameElement) : "";
+                        if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(name))
+                        {
+                            items[id] = name;
+                        }
+                    }
+
+                    if (pageCount < 50)
+                    {
+                        break;
+                    }
+                }
+
+                if (items.Count > 0)
+                {
+                    return (items, iblockType);
+                }
+            }
+            catch
+            {
+                // Some portals expose CRM fields but not the underlying list scope to a webhook.
+            }
+        }
+
+        return (new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), "");
     }
 
     private static bool FieldMatchesLabels(JsonElement fieldInfo, IReadOnlyCollection<string> labels)
