@@ -606,7 +606,12 @@ internal sealed partial class GoogleSheetsReportPublisher
             basicChart = new
             {
                 chartType,
-                legendPosition = chart.LegendPosition == "b" ? "BOTTOM_LEGEND" : "RIGHT_LEGEND",
+                legendPosition = chart.LegendPosition switch
+                {
+                    "b" => "BOTTOM_LEGEND",
+                    "none" => "NO_LEGEND",
+                    _ => "RIGHT_LEGEND"
+                },
                 axis = new[]
                 {
                     new { position = "BOTTOM_AXIS" },

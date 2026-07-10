@@ -319,7 +319,10 @@ internal static class SimpleXlsxWriter
         builder.AppendLine("      <c:layout/>");
         builder.Append(BuildChartBody(chart, chartIndex));
         builder.AppendLine("    </c:plotArea>");
-        builder.AppendLine($"""    <c:legend><c:legendPos val="{XmlEscape(chart.LegendPosition)}"/><c:layout/><c:overlay val="0"/></c:legend>""");
+        if (!string.Equals(chart.LegendPosition, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            builder.AppendLine($"""    <c:legend><c:legendPos val="{XmlEscape(chart.LegendPosition)}"/><c:layout/><c:overlay val="0"/></c:legend>""");
+        }
         builder.AppendLine("""    <c:plotVisOnly val="1"/>""");
         builder.AppendLine("  </c:chart>");
         builder.AppendLine("</c:chartSpace>");

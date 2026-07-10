@@ -422,6 +422,7 @@ internal sealed class AnalyticsReportService
             BuildSummarySheet(deals),
             BuildManagersSheet(deals),
             BuildChartsSheet(chartData),
+            BuildManagerEfficiencySheet(managers, dates, stageEvents),
             chartData.Sheet
         };
     }
@@ -532,6 +533,156 @@ internal sealed class AnalyticsReportService
         return new XlsxSheet("Движение", rows, BuildWidths(dates.Count + 1, first: 28, other: 11));
     }
 
+    private XlsxSheet BuildManagerEfficiencySheet(
+        IReadOnlyList<ManagerDeals> managers,
+        IReadOnlyList<DateTime> dates,
+        IReadOnlyList<StageMovementEvent> stageEvents)
+    {
+        const double targetActivity = 30;
+        const double targetArrival = 10;
+        const double resultWeight = 0.45;
+        const double activityWeight = 0.35;
+        const double arrivalWeight = 0.20;
+
+        var movementStages = _crmConfig.StageNames
+            .Select(pair => new StageInfo(pair.Key, pair.Value))
+            .Where(stage => !IsHiddenMovementStage(stage.Name))
+            .ToArray();
+        var sourceStages = movementStages.Where(stage => IsLeadOrRefusalStage(stage.Name)).ToArray();
+        var kpStages = movementStages.Where(stage => IsKpStageName(stage.Name)).ToArray();
+        var erpStages = movementStages.Where(stage => IsErpStageName(stage.Name)).ToArray();
+
+        var allStageEventsByDeal = stageEvents
+            .GroupBy(item => item.DealId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
+        var creationEventsByDeal = stageEvents
+            .Where(item => item.IsCreation)
+            .GroupBy(item => item.DealId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
+
+        var stats = new List<ManagerEfficiencyDaily>();
+        foreach (var manager in managers)
+        {
+            foreach (var date in dates)
+            {
+                var source = sourceStages.Sum(stage => CountFunnelActivity(manager.Deals, allStageEventsByDeal, stage.Id, date));
+                var kp = kpStages.Sum(stage => CountFunnelActivity(manager.Deals, allStageEventsByDeal, stage.Id, date));
+                var erp = erpStages.Sum(stage => CountFunnelActivity(manager.Deals, allStageEventsByDeal, stage.Id, date));
+                var arrival = sourceStages.Sum(stage => CountFunnelArrival(manager.Deals, creationEventsByDeal, stage.Id, date));
+                var activityRaw = movementStages.Sum(stage =>
+                    CountFunnelActivity(manager.Deals, allStageEventsByDeal, stage.Id, date) * GetEfficiencyStageWeight(stage.Name));
+
+                var kpConversion = source == 0 ? 0 : (double)kp / source;
+                var erpConversion = source == 0 ? 0 : (double)erp / source;
+                var confidence = Math.Min(1, source / 10.0);
+                var resultScore = (0.7 * kpConversion + 0.3 * erpConversion) * 100 * confidence;
+                var activityScore = Math.Min(100, activityRaw / targetActivity * 100);
+                var arrivalScore = Math.Min(100, arrival / targetArrival * 100);
+                var index = resultWeight * resultScore + activityWeight * activityScore + arrivalWeight * arrivalScore;
+
+                stats.Add(new ManagerEfficiencyDaily(
+                    manager.AssignedByName,
+                    date,
+                    index,
+                    resultScore,
+                    activityScore,
+                    arrivalScore,
+                    source,
+                    kp,
+                    erp,
+                    activityRaw,
+                    arrival));
+            }
+        }
+
+        var rows = new List<IReadOnlyList<XlsxCell>>
+        {
+            new[] { XlsxCell.Text("Эффективность менеджеров", 1) },
+            Array.Empty<XlsxCell>()
+        };
+        var topStart = rows.Count + 1;
+        rows.Add(new[] { XlsxCell.Text("Топ менеджеров за период", 1), XlsxCell.Text("Средний индекс", 1) });
+        var topStats = stats
+            .GroupBy(item => item.ManagerName)
+            .Select(group => new
+            {
+                ManagerName = group.Key,
+                AverageIndex = group.Average(item => item.Index)
+            })
+            .OrderByDescending(item => item.AverageIndex)
+            .ToArray();
+        foreach (var item in topStats)
+        {
+            rows.Add(new[] { XlsxCell.Text(item.ManagerName, 3), XlsxCell.Number(item.AverageIndex / 100, 4) });
+        }
+        var topEnd = rows.Count;
+        var topChartEnd = Math.Min(topEnd, topStart + 5);
+
+        rows.Add(Array.Empty<XlsxCell>());
+        var lineDataStart = rows.Count + 1;
+        var lineHeader = new List<XlsxCell> { XlsxCell.Text("Индекс по датам", 1) };
+        lineHeader.AddRange(managers.Select(manager => XlsxCell.Text(manager.AssignedByName, 1)));
+        rows.Add(lineHeader);
+        foreach (var date in dates)
+        {
+            var row = new List<XlsxCell> { XlsxCell.Text(date.ToString("dd.MM", CultureInfo.InvariantCulture), 3) };
+            foreach (var manager in managers)
+            {
+                var stat = stats.First(item => item.ManagerName == manager.AssignedByName && item.Date.Date == date.Date);
+                row.Add(XlsxCell.Number(stat.Index / 100, 4));
+            }
+
+            rows.Add(row);
+        }
+        var lineDataEnd = rows.Count;
+
+        rows.Add(Array.Empty<XlsxCell>());
+        rows.Add(PadRow(20, XlsxCell.Text("Методика расчета", 1)));
+        rows.Add(PadRow(20, XlsxCell.Text("Индекс эффективности = 45% Результат + 35% Активность + 20% Приход.", 3)));
+        rows.Add(PadRow(20, XlsxCell.Text("Результат = (70% конверсия в КП + 30% конверсия в 1С) * доверие.", 3)));
+        rows.Add(PadRow(20, XlsxCell.Text("Доверие = min(1, база / 10), где база = ЛИД + ОТКАЗ за день.", 3)));
+        rows.Add(PadRow(20, XlsxCell.Text("Активность = min(100, взвешенные движения / 30 * 100).", 3)));
+        rows.Add(PadRow(20, XlsxCell.Text("Вес движений: ОТКАЗ=1, ЛИД=0.5, КВАЛИФИЦИРОВАН=2, КП=3, ПЕРЕДАНО В 1С=4.", 3)));
+        rows.Add(PadRow(20, XlsxCell.Text("Приход = min(100, заведено карточек / 10 * 100).", 3)));
+        rows.Add(PadRow(20, XlsxCell.Text("Стадии МУСОР и В РАБОТЕ В 1С в активности не учитываются.", 3)));
+
+        var charts = new List<XlsxChart>();
+        if (topChartEnd > topStart)
+        {
+            charts.Add(new XlsxChart(
+                "Средний индекс за период (топ-5 менеджеров)",
+                XlsxChartType.Column,
+                new[] { new XlsxChartSeries("Средний индекс", Range("Эффективность менеджеров", 1, topStart + 1, 1, topChartEnd), Range("Эффективность менеджеров", 2, topStart + 1, 2, topChartEnd)) },
+                6,
+                0,
+                18,
+                16,
+                ShowValueLabels: true,
+                LabelFormat: "0.00%",
+                LegendPosition: "none"));
+        }
+
+        for (var managerIndex = 0; managerIndex < managers.Count; managerIndex++)
+        {
+            var manager = managers[managerIndex];
+            charts.Add(new XlsxChart(
+                $"Индекс эффективности: {manager.AssignedByName}",
+                XlsxChartType.Line,
+                new[] { new XlsxChartSeries(manager.AssignedByName, Range("Эффективность менеджеров", 1, lineDataStart + 1, 1, lineDataEnd), Range("Эффективность менеджеров", managerIndex + 2, lineDataStart + 1, managerIndex + 2, lineDataEnd)) },
+                6,
+                18 + managerIndex * 18,
+                18,
+                34 + managerIndex * 18,
+                LegendPosition: "none"));
+        }
+
+        return new XlsxSheet(
+            "Эффективность менеджеров",
+            rows,
+            new double[] { 28, 14, 14, 14, 14, 14, 4, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 4, 14, 56, 28, 28 },
+            Charts: charts);
+    }
+
     private static int CountFunnelArrival(
         IReadOnlyList<AnalyticsDeal> managerDeals,
         IReadOnlyDictionary<string, StageMovementEvent[]> creationEventsByDeal,
@@ -611,6 +762,42 @@ internal sealed class AnalyticsReportService
         }
 
         return cells;
+    }
+
+    private static IReadOnlyList<XlsxCell> PadRow(int offset, XlsxCell cell)
+    {
+        return Enumerable.Range(0, offset).Select(_ => XlsxCell.Text("")).Append(cell).ToArray();
+    }
+
+    private static double GetEfficiencyStageWeight(string stageName)
+    {
+        var value = Normalize(stageName);
+        if (value.Contains("отказ", StringComparison.Ordinal))
+        {
+            return 1;
+        }
+
+        if (value.Equals("лид", StringComparison.Ordinal))
+        {
+            return 0.5;
+        }
+
+        if (value.Contains("квалифиц", StringComparison.Ordinal))
+        {
+            return 2;
+        }
+
+        if (IsKpStageName(stageName))
+        {
+            return 3;
+        }
+
+        if (IsErpStageName(stageName))
+        {
+            return 4;
+        }
+
+        return 1;
     }
 
     private XlsxSheet BuildKpControlSheet(IReadOnlyList<AnalyticsDeal> deals)
@@ -1213,6 +1400,19 @@ internal sealed class AnalyticsReportService
         public double KpConversion => Total == 0 ? 0 : (double)Kp / Total;
         public double ErpConversion => Total == 0 ? 0 : (double)Erp / Total;
     }
+
+    private sealed record ManagerEfficiencyDaily(
+        string ManagerName,
+        DateTime Date,
+        double Index,
+        double ResultScore,
+        double ActivityScore,
+        double ArrivalScore,
+        int Source,
+        int Kp,
+        int Erp,
+        double ActivityRaw,
+        int Arrival);
 
     private sealed record FieldMetadata(
         string Code,
