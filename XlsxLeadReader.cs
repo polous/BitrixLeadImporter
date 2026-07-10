@@ -652,6 +652,12 @@ internal sealed class XlsxLeadReader
             case "Inn":
                 lead.Inn = MergeValue(lead.Inn, value);
                 break;
+            case "Ogrn":
+                lead.Ogrn = MergeValue(lead.Ogrn, value);
+                break;
+            case "Okved":
+                lead.Okved = MergeValue(lead.Okved, value);
+                break;
             case "CompanyType":
                 lead.CompanyType = MergeValue(lead.CompanyType, value);
                 break;

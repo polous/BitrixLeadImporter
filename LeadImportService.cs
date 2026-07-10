@@ -26,6 +26,7 @@ internal sealed class LeadImportService
     private readonly BitrixClient _client;
     private readonly AppSettings _settings;
     private readonly ResolvedCrmConfig _crmConfig;
+    private readonly Dictionary<string, string> _companyRequisitePresetIds = new(StringComparer.OrdinalIgnoreCase);
 
     public LeadImportService(BitrixClient client, AppSettings settings, ResolvedCrmConfig crmConfig)
     {
@@ -87,15 +88,17 @@ internal sealed class LeadImportService
     {
         var readyRows = rows.Where(x => x.Status == ImportStatus.Ready).ToArray();
         var createdDealIds = new List<string>();
+        var companyCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var commandOwners = new Dictionary<string, LeadRow>(StringComparer.OrdinalIgnoreCase);
         var commands = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var commandIndex = 0;
 
         foreach (var row in readyRows)
         {
+            var companyId = await ResolveOrCreateCompanyAsync(row, manager, companyCache, progress, cancellationToken);
             var key = $"deal_{++commandIndex}";
             commandOwners[key] = row;
-            commands[key] = BitrixClient.BuildCommand("crm.deal.add", BuildDealCreateParameters(row, manager));
+            commands[key] = BitrixClient.BuildCommand("crm.deal.add", BuildDealCreateParameters(row, manager, companyId));
 
             if (commands.Count >= Math.Max(1, _settings.BatchSize))
             {
@@ -911,7 +914,454 @@ internal sealed class LeadImportService
         return result;
     }
 
-    private Dictionary<string, string> BuildDealCreateParameters(LeadRow row, BitrixUser manager)
+    private async Task<string> ResolveOrCreateCompanyAsync(
+        LeadRow row,
+        BitrixUser manager,
+        Dictionary<string, string> cache,
+        IProgress<string>? progress,
+        CancellationToken cancellationToken)
+    {
+        var requisites = ExtractCompanyRequisites(row);
+        if (string.IsNullOrWhiteSpace(requisites.Inn) && string.IsNullOrWhiteSpace(requisites.Ogrn))
+        {
+            return "";
+        }
+
+        var cacheKey = !string.IsNullOrWhiteSpace(requisites.Inn)
+            ? $"inn:{requisites.Inn}"
+            : $"ogrn:{requisites.Ogrn}";
+        if (cache.TryGetValue(cacheKey, out var cachedCompanyId))
+        {
+            await TrySyncCompanyRequisitesAsync(cachedCompanyId, row, requisites, progress, cancellationToken);
+            return cachedCompanyId;
+        }
+
+        try
+        {
+            var companyId = !string.IsNullOrWhiteSpace(requisites.Inn)
+                ? await FindCompanyIdByRequisiteAsync("RQ_INN", requisites.Inn, cancellationToken)
+                : "";
+            if (string.IsNullOrWhiteSpace(companyId) && !string.IsNullOrWhiteSpace(requisites.Ogrn))
+            {
+                companyId = await FindCompanyIdByRequisiteAsync("RQ_OGRN", requisites.Ogrn, cancellationToken);
+                if (string.IsNullOrWhiteSpace(companyId))
+                {
+                    companyId = await FindCompanyIdByRequisiteAsync("RQ_OGRNIP", requisites.Ogrn, cancellationToken);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(companyId))
+            {
+                companyId = await FindCompanyIdByTitleAsync(row.CompanyName, cancellationToken);
+            }
+
+            if (string.IsNullOrWhiteSpace(companyId))
+            {
+                companyId = await CreateCompanyAsync(row, manager, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(companyId))
+                {
+                    progress?.Report($"Создана компания #{companyId}: {row.CompanyName}");
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(companyId))
+            {
+                await TrySyncCompanyRequisitesAsync(companyId, row, requisites, progress, cancellationToken);
+                cache[cacheKey] = companyId;
+                return companyId;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Company resolve/create error, row {row.RowNumber}: {ex}");
+            progress?.Report($"Не удалось создать/найти компанию для строки {row.RowNumber}: {ex.Message}");
+        }
+
+        return "";
+    }
+
+    private async Task<string> FindCompanyIdByRequisiteAsync(string fieldName, string value, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return "";
+        }
+
+        try
+        {
+            using var document = await _client.CallAsync("crm.requisite.list", new
+            {
+                filter = new Dictionary<string, object?>
+                {
+                    ["ENTITY_TYPE_ID"] = 4,
+                    [fieldName] = value
+                },
+                select = new[] { "ENTITY_ID" }
+            }, cancellationToken);
+
+            if (!document.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array)
+            {
+                return "";
+            }
+
+            return result.EnumerateArray()
+                .Select(item => item.TryGetProperty("ENTITY_ID", out var idElement) ? BitrixClient.GetString(idElement) : "")
+                .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id)) ?? "";
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Company requisite search error {fieldName}={value}: {ex}");
+            return "";
+        }
+    }
+
+    private async Task<string> FindCompanyIdByTitleAsync(string companyName, CancellationToken cancellationToken)
+    {
+        var needle = BuildCompanyTitleNeedle(companyName);
+        if (string.IsNullOrWhiteSpace(needle))
+        {
+            return "";
+        }
+
+        try
+        {
+            using var document = await _client.CallAsync("crm.company.list", new
+            {
+                filter = new Dictionary<string, object?> { ["%TITLE"] = needle },
+                select = new[] { "ID", "TITLE" }
+            }, cancellationToken);
+
+            if (!document.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array)
+            {
+                return "";
+            }
+
+            var normalizedNeedle = XlsxLeadReader.NormalizeKey(needle);
+            foreach (var item in result.EnumerateArray())
+            {
+                var id = item.TryGetProperty("ID", out var idElement) ? BitrixClient.GetString(idElement) : "";
+                var title = item.TryGetProperty("TITLE", out var titleElement) ? BitrixClient.GetString(titleElement) : "";
+                var normalizedTitle = XlsxLeadReader.NormalizeKey(title);
+                if (!string.IsNullOrWhiteSpace(id)
+                    && (string.Equals(normalizedTitle, normalizedNeedle, StringComparison.Ordinal)
+                        || normalizedTitle.Contains(normalizedNeedle, StringComparison.Ordinal)
+                        || normalizedNeedle.Contains(normalizedTitle, StringComparison.Ordinal)))
+                {
+                    return id;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Company title search error {companyName}: {ex}");
+        }
+
+        return "";
+    }
+
+    private async Task<string> CreateCompanyAsync(LeadRow row, BitrixUser manager, CancellationToken cancellationToken)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["TITLE"] = string.IsNullOrWhiteSpace(row.CompanyName) ? row.Title : row.CompanyName.Trim(),
+            ["ASSIGNED_BY_ID"] = manager.Id,
+            ["OPENED"] = "Y"
+        };
+
+        using var document = await _client.CallAsync("crm.company.add", new { fields }, cancellationToken);
+        var result = document.RootElement.TryGetProperty("result", out var resultElement) ? resultElement : default;
+        return ExtractCreatedDealId(result);
+    }
+
+    private async Task TrySyncCompanyRequisitesAsync(
+        string companyId,
+        LeadRow row,
+        CompanyRequisites requisites,
+        IProgress<string>? progress,
+        CancellationToken cancellationToken)
+    {
+        string presetId;
+        try
+        {
+            presetId = await LoadCompanyRequisitePresetIdAsync(row, requisites, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Company requisite preset load error, company {companyId}: {ex}");
+            progress?.Report($"Компания #{companyId} создана, но шаблон реквизитов не загрузился: {ex.Message}");
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(presetId))
+        {
+            progress?.Report($"Компания #{companyId} создана, но шаблон реквизитов Bitrix не найден.");
+            return;
+        }
+
+        var existing = await TryLoadCompanyRequisiteAsync(companyId, presetId, cancellationToken);
+        if (existing is not null)
+        {
+            await TryUpdateCompanyRequisitesAsync(existing, row, requisites, progress, cancellationToken);
+            return;
+        }
+
+        var fields = BuildRequisiteCreateFields(companyId, row, requisites, presetId);
+
+        try
+        {
+            await _client.CallAsync("crm.requisite.add", new { fields }, cancellationToken);
+        }
+        catch (Exception ex) when (fields.Remove("RQ_OKVED"))
+        {
+            AppStorage.AppendAppLog($"Company requisite add retry without OKVED, company {companyId}: {ex}");
+            try
+            {
+                await _client.CallAsync("crm.requisite.add", new { fields }, cancellationToken);
+            }
+            catch (Exception retryEx)
+            {
+                AppStorage.AppendAppLog($"Company requisite add error, company {companyId}: {retryEx}");
+                progress?.Report($"Компания #{companyId} найдена/создана, но реквизиты не записались: {retryEx.Message}");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Company requisite add error, company {companyId}: {ex}");
+            progress?.Report($"Компания #{companyId} найдена/создана, но реквизиты не записались: {ex.Message}");
+        }
+    }
+
+    private async Task<CompanyRequisiteRecord?> TryLoadCompanyRequisiteAsync(
+        string companyId,
+        string presetId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var document = await _client.CallAsync("crm.requisite.list", new
+            {
+                order = new Dictionary<string, string> { ["ID"] = "ASC" },
+                filter = new Dictionary<string, object?>
+                {
+                    ["ENTITY_TYPE_ID"] = 4,
+                    ["ENTITY_ID"] = companyId
+                },
+                select = new[] { "ID", "PRESET_ID", "RQ_INN", "RQ_OGRN", "RQ_OGRNIP", "RQ_OKVED" }
+            }, cancellationToken);
+
+            if (!document.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            var records = result.EnumerateArray()
+                .Select(item => new CompanyRequisiteRecord(
+                    item.TryGetProperty("ID", out var idElement) ? BitrixClient.GetString(idElement) : "",
+                    item.TryGetProperty("PRESET_ID", out var presetElement) ? BitrixClient.GetString(presetElement) : "",
+                    item.TryGetProperty("RQ_INN", out var innElement) ? BitrixClient.GetString(innElement) : "",
+                    item.TryGetProperty("RQ_OGRN", out var ogrnElement) ? BitrixClient.GetString(ogrnElement) : "",
+                    item.TryGetProperty("RQ_OGRNIP", out var ogrnipElement) ? BitrixClient.GetString(ogrnipElement) : "",
+                    item.TryGetProperty("RQ_OKVED", out var okvedElement) ? BitrixClient.GetString(okvedElement) : ""))
+                .Where(item => !string.IsNullOrWhiteSpace(item.Id))
+                .ToArray();
+
+            return records.FirstOrDefault(item => string.Equals(item.PresetId, presetId, StringComparison.OrdinalIgnoreCase))
+                ?? records.FirstOrDefault();
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Company requisite load error, company {companyId}: {ex}");
+            return null;
+        }
+    }
+
+    private async Task TryUpdateCompanyRequisitesAsync(
+        CompanyRequisiteRecord existing,
+        LeadRow row,
+        CompanyRequisites requisites,
+        IProgress<string>? progress,
+        CancellationToken cancellationToken)
+    {
+        var fields = new Dictionary<string, object?>();
+        if (string.IsNullOrWhiteSpace(existing.Inn) && !string.IsNullOrWhiteSpace(requisites.Inn))
+        {
+            fields["RQ_INN"] = requisites.Inn;
+        }
+
+        if (IsIndividualEntrepreneur(row, requisites))
+        {
+            if (string.IsNullOrWhiteSpace(existing.Ogrnip) && !string.IsNullOrWhiteSpace(requisites.Ogrn))
+            {
+                fields["RQ_OGRNIP"] = requisites.Ogrn;
+            }
+        }
+        else if (string.IsNullOrWhiteSpace(existing.Ogrn) && !string.IsNullOrWhiteSpace(requisites.Ogrn))
+        {
+            fields["RQ_OGRN"] = requisites.Ogrn;
+        }
+
+        if (string.IsNullOrWhiteSpace(existing.Okved) && !string.IsNullOrWhiteSpace(requisites.Okved))
+        {
+            fields["RQ_OKVED"] = requisites.Okved;
+        }
+
+        if (fields.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _client.CallAsync("crm.requisite.update", new { id = existing.Id, fields }, cancellationToken);
+        }
+        catch (Exception ex) when (fields.Remove("RQ_OKVED"))
+        {
+            AppStorage.AppendAppLog($"Company requisite update retry without OKVED, requisite {existing.Id}: {ex}");
+            try
+            {
+                await _client.CallAsync("crm.requisite.update", new { id = existing.Id, fields }, cancellationToken);
+            }
+            catch (Exception retryEx)
+            {
+                AppStorage.AppendAppLog($"Company requisite update error, requisite {existing.Id}: {retryEx}");
+                progress?.Report($"Компания найдена, но реквизиты не обновились: {retryEx.Message}");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Company requisite update error, requisite {existing.Id}: {ex}");
+            progress?.Report($"Компания найдена, но реквизиты не обновились: {ex.Message}");
+        }
+    }
+
+    private static Dictionary<string, object?> BuildRequisiteCreateFields(
+        string companyId,
+        LeadRow row,
+        CompanyRequisites requisites,
+        string presetId)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["ENTITY_TYPE_ID"] = 4,
+            ["ENTITY_ID"] = companyId,
+            ["PRESET_ID"] = presetId,
+            ["NAME"] = string.IsNullOrWhiteSpace(row.CompanyName) ? row.Title : row.CompanyName.Trim()
+        };
+        if (!string.IsNullOrWhiteSpace(requisites.Inn))
+        {
+            fields["RQ_INN"] = requisites.Inn;
+        }
+
+        if (!string.IsNullOrWhiteSpace(requisites.Ogrn) && IsIndividualEntrepreneur(row, requisites))
+        {
+            fields["RQ_OGRNIP"] = requisites.Ogrn;
+        }
+        else if (!string.IsNullOrWhiteSpace(requisites.Ogrn))
+        {
+            fields["RQ_OGRN"] = requisites.Ogrn;
+        }
+
+        if (!string.IsNullOrWhiteSpace(requisites.Okved))
+        {
+            fields["RQ_OKVED"] = requisites.Okved;
+        }
+
+        return fields;
+    }
+
+    private async Task<string> LoadCompanyRequisitePresetIdAsync(
+        LeadRow row,
+        CompanyRequisites requisites,
+        CancellationToken cancellationToken)
+    {
+        var preferredName = IsIndividualEntrepreneur(row, requisites) ? "ип" : "организация";
+        if (_companyRequisitePresetIds.TryGetValue(preferredName, out var cachedPresetId))
+        {
+            return cachedPresetId;
+        }
+
+        using var document = await _client.CallAsync("crm.requisite.preset.list", new
+        {
+            select = new[] { "ID", "NAME", "ACTIVE", "COUNTRY_ID" }
+        }, cancellationToken);
+
+        if (!document.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array)
+        {
+            return "";
+        }
+
+        var presets = result.EnumerateArray().ToArray();
+        var presetId = presets
+            .Where(item => !item.TryGetProperty("ACTIVE", out var activeElement) || !string.Equals(BitrixClient.GetString(activeElement), "N", StringComparison.OrdinalIgnoreCase))
+            .Where(item =>
+            {
+                var name = item.TryGetProperty("NAME", out var nameElement)
+                    ? XlsxLeadReader.NormalizeKey(BitrixClient.GetString(nameElement))
+                    : "";
+                return string.Equals(name, preferredName, StringComparison.Ordinal);
+            })
+            .Select(item => item.TryGetProperty("ID", out var idElement) ? BitrixClient.GetString(idElement) : "")
+            .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id)) ?? "";
+        if (string.IsNullOrWhiteSpace(presetId))
+        {
+            presetId = presets
+                .Select(item => item.TryGetProperty("ID", out var idElement) ? BitrixClient.GetString(idElement) : "")
+                .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id)) ?? "";
+        }
+
+        if (string.IsNullOrWhiteSpace(presetId))
+        {
+            presetId = IsIndividualEntrepreneur(row, requisites) ? "2" : "1";
+        }
+
+        _companyRequisitePresetIds[preferredName] = presetId;
+        return presetId;
+    }
+
+    private static bool IsIndividualEntrepreneur(LeadRow row, CompanyRequisites requisites)
+    {
+        var normalized = XlsxLeadReader.NormalizeKey($"{row.CompanyName} {row.CompanyType}");
+        return normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("ип", StringComparer.Ordinal)
+            || requisites.Inn.Length == 12
+            || requisites.Ogrn.Length == 15;
+    }
+
+    private static CompanyRequisites ExtractCompanyRequisites(LeadRow row)
+    {
+        var inn = ExtractDigitsByLength(row.Inn, 10, 12);
+        var ogrn = ExtractDigitsByLength(row.Ogrn, 13, 15);
+        if (string.IsNullOrWhiteSpace(ogrn))
+        {
+            ogrn = ExtractDigitsByLength(row.Inn, 13, 15);
+        }
+
+        return new CompanyRequisites(inn, ogrn, ExtractOkved(row.Okved));
+    }
+
+    private static string ExtractDigitsByLength(string value, params int[] lengths)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return "";
+        }
+
+        var chunks = new string(value.Select(ch => char.IsDigit(ch) ? ch : ' ').ToArray())
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return chunks.FirstOrDefault(chunk => lengths.Contains(chunk.Length)) ?? "";
+    }
+
+    private static string ExtractOkved(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return "";
+        }
+
+        var candidate = new string(value.Trim().TakeWhile(ch => char.IsDigit(ch) || ch == '.').ToArray());
+        return candidate.Length > 0 ? candidate : value.Trim();
+    }
+
+    private Dictionary<string, string> BuildDealCreateParameters(LeadRow row, BitrixUser manager, string companyId)
     {
         var fields = new Dictionary<string, string>
         {
@@ -922,9 +1372,15 @@ internal sealed class LeadImportService
             ["fields[OPENED]"] = "Y",
             ["fields[COMMENTS]"] = BuildComment(row)
         };
+        if (!string.IsNullOrWhiteSpace(companyId))
+        {
+            fields["fields[COMPANY_ID]"] = companyId;
+        }
 
         AddMappedField(fields, "ContactName", row.ContactName);
         AddMappedField(fields, "Inn", row.Inn);
+        AddMappedField(fields, "Ogrn", row.Ogrn);
+        AddMappedField(fields, "Okved", row.Okved);
         AddMappedField(fields, "CompanyType", row.CompanyType);
         AddMappedField(fields, "Phone", row.Phone);
         AddMappedField(fields, "Email", row.Email);
@@ -1022,12 +1478,15 @@ internal sealed class LeadImportService
     private static string BuildComment(LeadRow row)
     {
         var builder = new StringBuilder();
+        var requisites = ExtractCompanyRequisites(row);
         builder.AppendLine("Импортировано из Excel.");
         builder.AppendLine($"Строка Excel: {row.RowNumber}");
         builder.AppendLine();
 
         AddLine("Компания", row.CompanyName);
-        AddLine("ИНН/ОГРН", row.Inn);
+        AddLine("ИНН", requisites.Inn);
+        AddLine("ОГРН", requisites.Ogrn);
+        AddLine("ОКВЭД", requisites.Okved);
         AddLine("Тип компании", row.CompanyType);
         AddLine("Контакт", row.ContactName);
         AddLine("Телефон", row.Phone);
@@ -1329,6 +1788,14 @@ internal sealed class LeadImportService
 
     private sealed record DuplicateProbe(LeadRow Row, string FieldLabel, string Value, DuplicateProbeKind Kind);
     private enum DuplicateProbeKind { Communication, DealList }
+    private sealed record CompanyRequisites(string Inn, string Ogrn, string Okved);
+    private sealed record CompanyRequisiteRecord(
+        string Id,
+        string PresetId,
+        string Inn,
+        string Ogrn,
+        string Ogrnip,
+        string Okved);
     private sealed record DuplicateInfo(
         string FieldLabel,
         string Value,

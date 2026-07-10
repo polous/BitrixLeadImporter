@@ -19,6 +19,8 @@ internal sealed class LeadRow
     public Dictionary<string, string> RawValues { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public string CompanyName { get; set; } = "";
     public string Inn { get; set; } = "";
+    public string Ogrn { get; set; } = "";
+    public string Okved { get; set; } = "";
     public string CompanyType { get; set; } = "";
     public string ContactName { get; set; } = "";
     public string Phone { get; set; } = "";
@@ -146,13 +148,15 @@ internal static class SettingsDefaults
         return new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
             ["CompanyName"] = ["Компания", "Организация", "Название компании", "Наименование", "Юр. лицо", "Контрагент"],
-            ["Inn"] = ["ИНН", "ОГРН"],
+            ["Inn"] = ["ИНН"],
+            ["Ogrn"] = ["ОГРН", "ОГРНИП"],
+            ["Okved"] = ["ОКВЭД", "Основной ОКВЭД", "Код ОКВЭД"],
             ["CompanyType"] = ["Тип компании", "Тип", "Формат", "Категория"],
             ["ContactName"] = ["ФИО", "Контакт", "Контактное лицо", "Клиент", "Имя", "ФИ", "Руководство", "Руководитель"],
             ["Phone"] = ["Телефон", "Телефон 1", "Номер", "Мобильный", "Тел", "Phone", "Сотовые"],
             ["Email"] = ["Email", "E-mail", "Почта", "Электронная почта", "Электронная почта / мессенджер", "Электронный адрес"],
             ["Address"] = ["Адрес", "Юридический адрес", "Местонахождение организации", "Адрес организации", "Адрес (место нахождения)"],
-            ["Region"] = ["Регион", "Область", "Край", "Республика", "Субъект РФ", "Регион / Область"],
+            ["Region"] = ["Регион", "Регион РФ", "Регионы РФ", "Область", "Край", "Республика", "Субъект РФ", "Регион / Область", "Местонахождение организации", "Местоположение организации"],
             ["City"] = ["Город", "Населенный пункт"],
             ["Website"] = ["Сайт", "Web", "Website", "WWW"],
             ["Source"] = ["Источник", "Источник получения лида", "База", "Канал"],
@@ -166,7 +170,9 @@ internal static class SettingsDefaults
         return new Dictionary<string, CrmFieldMapping>(StringComparer.OrdinalIgnoreCase)
         {
             ["ContactName"] = new() { Labels = ["ФИО", "Контактное лицо", "Клиент"] },
-            ["Inn"] = new() { Labels = ["ИНН", "ОГРН"] },
+            ["Inn"] = new() { Labels = ["ИНН"] },
+            ["Ogrn"] = new() { Labels = ["ОГРН", "ОГРНИП"] },
+            ["Okved"] = new() { Labels = ["ОКВЭД"] },
             ["CompanyType"] = new() { Labels = ["Тип компании"] },
             ["Phone"] = new() { Labels = ["Телефон"] },
             ["Email"] = new() { Labels = ["Электронная почта / мессенджер", "Email", "E-mail", "Почта"] },
