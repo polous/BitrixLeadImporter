@@ -24,6 +24,7 @@ public sealed class MainForm : Form
     private readonly Button _refreshUsersButton;
     private readonly Button _analyticsButton;
     private readonly Button _cleanupDuplicatesButton;
+    private readonly Button _reconcileButton;
     private readonly Button _createButton;
     private readonly Label _summaryLabel;
 
@@ -189,6 +190,10 @@ public sealed class MainForm : Form
         _createButton = new Button { Text = "Создать сделки", AutoSize = true, Padding = new Padding(14, 6, 14, 6) };
         _createButton.Click += CreateButtonOnClick;
         buttons.Controls.Add(_createButton);
+
+        _reconcileButton = new Button { Text = "Сверить с Bitrix", AutoSize = true, Padding = new Padding(14, 6, 14, 6) };
+        _reconcileButton.Click += ReconcileButtonOnClick;
+        buttons.Controls.Add(_reconcileButton);
 
         _cleanupDuplicatesButton = new Button { Text = "Чистка дублей", AutoSize = true, Padding = new Padding(14, 6, 14, 6) };
         _cleanupDuplicatesButton.Click += CleanupDuplicatesButtonOnClick;
@@ -634,6 +639,56 @@ public sealed class MainForm : Form
         }
     }
 
+    private async void ReconcileButtonOnClick(object? sender, EventArgs e)
+    {
+        try
+        {
+            SaveSettingsFromUi();
+            if (string.IsNullOrWhiteSpace(_settings.BitrixWebhook))
+            {
+                MessageBox.Show(this, "В BitrixLeadImporter\\.env не задан BITRIX_WEBHOOK.", "Bitrix Lead Importer", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (_rows.Count == 0)
+            {
+                MessageBox.Show(this, "Сначала загрузи данные из выбранного источника.", "Bitrix Lead Importer", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            SetBusy(true);
+            _logTextBox.Clear();
+            LogInfo("Сверяю строки Excel с Bitrix без создания сделок...");
+            _resolvedCrmConfig = await ResolveCrmConfigAsync();
+            var client = new BitrixClient(_settings.BitrixWebhook);
+            var service = new LeadImportService(client, _settings, _resolvedCrmConfig);
+            var progress = new Progress<string>(LogInfo);
+            await service.CheckBitrixDuplicatesAsync(_rows, progress, CancellationToken.None);
+            BindRows();
+            LogSummary();
+            SetBusy(false);
+
+            var found = _rows.Count(x => x.Status is ImportStatus.DuplicateInBitrix or ImportStatus.Created);
+            var notFound = _rows.Count(x => x.Status == ImportStatus.Ready);
+            var inFileDuplicates = _rows.Count(x => x.Status == ImportStatus.DuplicateInFile);
+            var errors = _rows.Count(x => x.Status is ImportStatus.Invalid or ImportStatus.Error);
+            LogInfo($"Сверка завершена. В CRM найдено: {found}; не найдено: {notFound}; дубли внутри Excel: {inFileDuplicates}; ошибки: {errors}.");
+
+            ShowReconciliationResultsDialog(found, notFound, inFileDuplicates, errors);
+        }
+        catch (Exception ex)
+        {
+            AppStorage.AppendAppLog($"Reconcile error: {ex}");
+            LogError(ex.Message);
+            SetBusy(false);
+            MessageBox.Show(this, ex.Message, "Ошибка сверки с Bitrix", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
     private async void CleanupDuplicatesButtonOnClick(object? sender, EventArgs e)
     {
         try
@@ -940,6 +995,187 @@ public sealed class MainForm : Form
         }
     }
 
+    private static string FormatReconciliationStatus(ImportStatus status)
+    {
+        return status switch
+        {
+            ImportStatus.DuplicateInBitrix or ImportStatus.Created => "Найдено в CRM",
+            ImportStatus.Ready => "Не найдено в CRM",
+            ImportStatus.DuplicateInFile => "Дубль внутри Excel",
+            ImportStatus.Invalid => "Ошибка данных",
+            ImportStatus.Error => "Ошибка проверки",
+            ImportStatus.Pending => "Не проверено",
+            _ => status.ToString()
+        };
+    }
+
+    private void ShowReconciliationResultsDialog(int found, int notFound, int inFileDuplicates, int errors)
+    {
+        using var dialog = new Form
+        {
+            Text = "Сверка с Bitrix",
+            StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false,
+            MaximizeBox = true,
+            ShowInTaskbar = false,
+            Size = new Size(1320, 760),
+            MinimumSize = new Size(1100, 620)
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Padding = new Padding(12)
+        };
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        dialog.Controls.Add(layout);
+
+        var summary = new Label
+        {
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 10),
+            Text = $"В CRM найдено: {found}; не найдено: {notFound}; дубли внутри Excel: {inFileDuplicates}; ошибки: {errors}."
+        };
+        layout.Controls.Add(summary, 0, 0);
+
+        var grid = new DataGridView
+        {
+            Dock = DockStyle.Fill,
+            ReadOnly = true,
+            AllowUserToAddRows = false,
+            AllowUserToDeleteRows = false,
+            AutoGenerateColumns = false,
+            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+            BackgroundColor = Color.White,
+            RowHeadersVisible = false
+        };
+        grid.DataBindingComplete += (_, _) => ColorReconciliationRows(grid);
+        AddReconciliationColumn(grid, "Результат", nameof(ReconciliationPreviewRow.Result), 0.9f);
+        AddReconciliationColumn(grid, "Строка", nameof(ReconciliationPreviewRow.RowNumber), 0.45f);
+        AddReconciliationColumn(grid, "Компания", nameof(ReconciliationPreviewRow.CompanyName), 1.35f);
+        AddReconciliationColumn(grid, "ИНН", nameof(ReconciliationPreviewRow.Inn), 0.7f);
+        AddReconciliationColumn(grid, "ОГРН", nameof(ReconciliationPreviewRow.Ogrn), 0.8f);
+        AddReconciliationColumn(grid, "ОКВЭД", nameof(ReconciliationPreviewRow.Okved), 0.55f);
+        AddReconciliationColumn(grid, "Контакт", nameof(ReconciliationPreviewRow.ContactName), 0.9f);
+        AddReconciliationColumn(grid, "Телефон", nameof(ReconciliationPreviewRow.Phone), 0.85f);
+        AddReconciliationColumn(grid, "Email", nameof(ReconciliationPreviewRow.Email), 0.9f);
+        AddReconciliationColumn(grid, "Регион", nameof(ReconciliationPreviewRow.Region), 0.85f);
+        AddReconciliationColumn(grid, "Город", nameof(ReconciliationPreviewRow.City), 0.7f);
+        AddReconciliationColumn(grid, "Название карточки", nameof(ReconciliationPreviewRow.DealTitle), 1.35f);
+        AddReconciliationColumn(grid, "Стадия", nameof(ReconciliationPreviewRow.StageName), 0.9f);
+        AddReconciliationColumn(grid, "Заметка", nameof(ReconciliationPreviewRow.Note), 1.1f);
+        grid.DataSource = _rows
+            .OrderBy(row => row.Status is ImportStatus.DuplicateInBitrix or ImportStatus.Created ? 0 : 1)
+            .ThenBy(row => row.RowNumber)
+            .Select(BuildReconciliationPreviewRow)
+            .ToArray();
+        layout.Controls.Add(grid, 0, 1);
+
+        var closeButton = new Button { Text = "Закрыть", AutoSize = true, Padding = new Padding(18, 7, 18, 7), DialogResult = DialogResult.OK };
+        var bottom = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, AutoSize = true };
+        bottom.Controls.Add(closeButton);
+        layout.Controls.Add(bottom, 0, 2);
+        dialog.AcceptButton = closeButton;
+        dialog.CancelButton = closeButton;
+        dialog.ShowDialog(this);
+    }
+
+    private static void AddReconciliationColumn(DataGridView grid, string header, string propertyName, float fillWeight)
+    {
+        grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            HeaderText = header,
+            DataPropertyName = propertyName,
+            FillWeight = fillWeight,
+            SortMode = DataGridViewColumnSortMode.Automatic
+        });
+    }
+
+    private static void ColorReconciliationRows(DataGridView grid)
+    {
+        foreach (DataGridViewRow row in grid.Rows)
+        {
+            if (row.DataBoundItem is not ReconciliationPreviewRow item)
+            {
+                continue;
+            }
+
+            row.DefaultCellStyle.BackColor = item.Status switch
+            {
+                ImportStatus.DuplicateInBitrix or ImportStatus.Created => Color.FromArgb(228, 245, 233),
+                ImportStatus.Ready => Color.FromArgb(232, 244, 255),
+                ImportStatus.DuplicateInFile => Color.FromArgb(255, 248, 225),
+                ImportStatus.Invalid or ImportStatus.Error => Color.FromArgb(255, 235, 238),
+                _ => Color.White
+            };
+        }
+    }
+
+    private static ReconciliationPreviewRow BuildReconciliationPreviewRow(LeadRow row)
+    {
+        var (dealTitle, stageName) = ExtractDealInfo(row.StatusDetails);
+        return new ReconciliationPreviewRow(
+            row.Status,
+            FormatReconciliationStatus(row.Status),
+            row.RowNumber,
+            row.CompanyName,
+            row.Inn,
+            row.Ogrn,
+            row.Okved,
+            row.ContactName,
+            row.Phone,
+            row.Email,
+            row.Region,
+            row.City,
+            dealTitle,
+            stageName,
+            BuildReconciliationNote(row, dealTitle, stageName));
+    }
+
+    private static string BuildReconciliationNote(LeadRow row, string dealTitle, string stageName)
+    {
+        return row.Status switch
+        {
+            ImportStatus.DuplicateInBitrix or ImportStatus.Created when !string.IsNullOrWhiteSpace(dealTitle) => "Есть в выбранной воронке",
+            ImportStatus.DuplicateInBitrix or ImportStatus.Created => "Есть в CRM",
+            ImportStatus.Ready => "В выбранной воронке не найдено",
+            ImportStatus.DuplicateInFile => "Повтор в загруженном Excel",
+            ImportStatus.Invalid => row.StatusDetails,
+            ImportStatus.Error => row.StatusDetails,
+            _ => ""
+        };
+    }
+
+    private static (string DealTitle, string StageName) ExtractDealInfo(string details)
+    {
+        var title = "";
+        var firstQuote = details.IndexOf('"');
+        if (firstQuote >= 0)
+        {
+            var secondQuote = details.IndexOf('"', firstQuote + 1);
+            if (secondQuote > firstQuote)
+            {
+                title = details[(firstQuote + 1)..secondQuote];
+            }
+        }
+
+        var stage = "";
+        var markerIndex = details.IndexOf("этап:", StringComparison.OrdinalIgnoreCase);
+        if (markerIndex >= 0)
+        {
+            var start = markerIndex + "этап:".Length;
+            var end = details.IndexOfAny([';', ','], start);
+            stage = (end > start ? details[start..end] : details[start..]).Trim();
+        }
+
+        return (title, stage);
+    }
+
     private async Task<ResolvedCrmConfig> ResolveCrmConfigAsync()
     {
         SaveSettingsFromUi();
@@ -1089,7 +1325,9 @@ public sealed class MainForm : Form
         table.Columns.Add("Строка");
         table.Columns.Add("Статус");
         table.Columns.Add("Компания");
-        table.Columns.Add("ИНН/ОГРН");
+        table.Columns.Add("ИНН");
+        table.Columns.Add("ОГРН");
+        table.Columns.Add("ОКВЭД");
         table.Columns.Add("Контакт");
         table.Columns.Add("Телефон");
         table.Columns.Add("Email");
@@ -1105,6 +1343,8 @@ public sealed class MainForm : Form
                 FormatStatus(row.Status),
                 row.CompanyName,
                 row.Inn,
+                row.Ogrn,
+                row.Okved,
                 row.ContactName,
                 row.Phone,
                 row.Email,
@@ -1166,6 +1406,7 @@ public sealed class MainForm : Form
         _refreshUsersButton.Enabled = !busy;
         _analyticsButton.Enabled = !busy;
         _cleanupDuplicatesButton.Enabled = !busy;
+        _reconcileButton.Enabled = !busy && _rows.Count > 0;
         _createButton.Enabled = !busy && _rows.Any(x => x.Status == ImportStatus.Ready) && _managerComboBox.SelectedItem is BitrixUser;
     }
 
@@ -1175,6 +1416,7 @@ public sealed class MainForm : Form
         _sheetComboBox.Enabled = _sheetComboBox.Items.Count > 0;
         _loadSheetsButton.Enabled = true;
         _analyticsButton.Enabled = true;
+        _reconcileButton.Enabled = _rows.Count > 0;
         _createButton.Enabled = _rows.Any(x => x.Status == ImportStatus.Ready) && _managerComboBox.SelectedItem is BitrixUser;
         _summaryLabel.Text = BuildSummary();
     }
@@ -1242,6 +1484,23 @@ public sealed class MainForm : Form
         string KeptDeal,
         string KeptCreatedAt,
         string KeptStageName);
+
+    private sealed record ReconciliationPreviewRow(
+        ImportStatus Status,
+        string Result,
+        int RowNumber,
+        string CompanyName,
+        string Inn,
+        string Ogrn,
+        string Okved,
+        string ContactName,
+        string Phone,
+        string Email,
+        string Region,
+        string City,
+        string DealTitle,
+        string StageName,
+        string Note);
 }
 
 internal static class ControlExtensions
